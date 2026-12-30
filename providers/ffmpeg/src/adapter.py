@@ -15,6 +15,8 @@ import sys
 import tempfile
 import unicodedata
 import zipfile
+from collections import deque
+from decimal import Decimal
 from fractions import Fraction
 
 import imageio_ffmpeg
@@ -1530,11 +1532,8 @@ def video_frames_thumbnail(inp, s, out_dir):
 
 # Three successive classifications establish a run. One or two contrary
 # classifications are uncertain; three progressive frames end a segment.
-# Keep the filter expression short enough for a Windows command line. A video
-# with more segments fails explicitly instead of leaving late sections untreated.
 _MIN_CONSECUTIVE_INTERLACED = 3        # frames to start a segment
 _MIN_CONSECUTIVE_PROGRESSIVE = 3       # frames to end a segment
-_MAX_SEGMENTS = 30
 
 
 _IDET_IDLE_TIMEOUT = 60
@@ -1607,27 +1606,40 @@ def _idet_lines(proc):
 
 
 def _parse_idet_lines(lines):
-    """Pair each classification with the PTS printed in its own metadata record."""
+    """Pair each metadata classification with its PTS and original field flag."""
     timestamp = classification = None
     in_record = False
-    previous = None
+    previous = frame_index = None
+    field_flags = deque()
 
     def complete():
         if timestamp is None or classification is None:
             raise Stop("video.detect-failed", "Incomplete interlacing metadata record",
                        "Check that the video is readable.")
-        return classification, timestamp
+        if not field_flags or field_flags[0][0] != frame_index:
+            raise Stop("video.detect-failed", "Interlacing metadata and frame flags disagree",
+                       "Check that the video is readable.")
+        _, field_flag = field_flags.popleft()
+        return classification, timestamp, field_flag
 
     for line in lines:
-        if line.startswith("frame:"):
+        if "Parsed_showinfo_" in line and " n:" in line:
+            match = re.search(r"\bn:\s*(\d+)\s+pts:.*\bi:([PTB?])(?:\s|$)", line)
+            if not match or len(field_flags) >= 64:
+                raise Stop("video.detect-failed", "Invalid or delayed picture field metadata",
+                           "Check that the video is readable.")
+            field_flags.append((int(match.group(1)), match.group(2)))
+        elif line.startswith("frame:"):
             if in_record:
                 yield complete()
+            index = re.match(r"frame:(\d+)\b", line)
+            frame_index = int(index.group(1)) if index else None
             match = re.search(r"\bpts_time:([^\s]+)", line)
             try:
                 timestamp = float(match.group(1)) if match else None
             except ValueError:
                 timestamp = None
-            if timestamp is None or not math.isfinite(timestamp) or (previous is not None and timestamp <= previous):
+            if frame_index is None or timestamp is None or not math.isfinite(timestamp) or (previous is not None and timestamp <= previous):
                 raise Stop("video.detect-failed", "Invalid interlacing presentation timestamp",
                            "Check that the video timestamps are readable and ordered.")
             previous = timestamp
@@ -1640,54 +1652,63 @@ def _parse_idet_lines(lines):
                            "Check that the video is readable.")
     if in_record:
         yield complete()
+        if field_flags:
+            raise Stop("video.detect-failed", "Unmatched picture field metadata",
+                       "Check that the video is readable.")
     else:
         raise Stop("video.detect-failed", "No interlacing metadata was produced",
                    "Check that the video contains readable pictures.")
 
 
 def _iter_idet_frames(inp):
-    """Yield classification and presentation time from one FFmpeg metadata pass."""
-    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", inp, "-map", "0:V:0",
-           "-vf", "idet,metadata=print:file=-:key=lavfi.idet.single.current_frame",
+    """Yield classification and presentation time relative to the first picture."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", inp, "-map", "0:V:0",
+           "-vf", "setpts=PTS-STARTPTS,showinfo=checksum=0,idet,"
+                  "metadata=print:file=-:direct=1:key=lavfi.idet.single.current_frame",
            "-f", "null", "-"]
-    with tempfile.TemporaryFile() as errors:
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    except OSError as exc:
+        raise Stop("video.detect-failed", f"Could not start interlacing detection: {exc}",
+                   "Check that the video tool is available.") from exc
+    recent = deque(maxlen=8)
+    try:
+        lines = _idet_lines(proc)
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, bufsize=0)
-        except OSError as exc:
-            raise Stop("video.detect-failed", f"Could not start interlacing detection: {exc}",
-                       "Check that the video tool is available.") from exc
-        try:
-            lines = _idet_lines(proc)
-            try:
-                yield from _parse_idet_lines(lines)
-            finally:
-                lines.close()
-            try:
-                status = proc.wait(timeout=5)
-            except subprocess.TimeoutExpired as exc:
-                raise Stop("video.detect-stalled", "Interlacing detection did not exit",
-                           "Try a shorter or less damaged video.") from exc
-            if status:
-                errors.seek(0)
-                detail = errors.read(2048).decode("utf-8", errors="replace").strip()
-                raise Stop("video.detect-failed", detail or "Interlacing detection failed",
-                           "Check that the video is readable.")
+            def records():
+                for line in lines:
+                    recent.append(line)
+                    yield line
+            yield from _parse_idet_lines(records())
         finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
-            proc.stdout.close()
+            lines.close()
+        try:
+            status = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            raise Stop("video.detect-stalled", "Interlacing detection did not exit",
+                       "Try a shorter or less damaged video.") from exc
+        if status:
+            detail = "\n".join(recent)[-2048:]
+            raise Stop("video.detect-failed", f"Interlacing detection failed (exit {status}): {detail}",
+                       "Check that the video is readable.")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        proc.stdout.close()
 
 
 def _comb_lines_segments(inp):
-    """Find interlaced runs; three progressive frames confirm a boundary."""
-    segments = []
-    start = candidate_start = last_interlaced = None
+    """Stream interlaced runs as half-open presentation-time intervals."""
+    start = candidate_start = candidate_end = None
     interlaced_run = progressive_run = 0
     frames = _iter_idet_frames(inp)
     try:
-        for classification, t in frames:
-            is_interlaced = classification in ("tff", "bff")
+        for classification, t, field_flag in frames:
+            # Moving progressive patterns can fool idet; respect an explicit
+            # progressive field flag and use idet when the flag is unknown.
+            is_interlaced = field_flag in ("T", "B") or (
+                field_flag == "?" and classification in ("tff", "bff"))
             if start is None:
                 if is_interlaced:
                     if interlaced_run == 0:
@@ -1695,31 +1716,25 @@ def _comb_lines_segments(inp):
                     interlaced_run += 1
                     if interlaced_run >= _MIN_CONSECUTIVE_INTERLACED:
                         start = candidate_start
-                        last_interlaced = t
                         progressive_run = 0
                 else:
                     interlaced_run = 0
             else:
                 if is_interlaced:
                     progressive_run = 0
-                    last_interlaced = t
+                    candidate_end = None
                 else:
+                    if progressive_run == 0:
+                        candidate_end = t
                     progressive_run += 1
                     if progressive_run >= _MIN_CONSECUTIVE_PROGRESSIVE:
-                        if len(segments) == _MAX_SEGMENTS:
-                            raise Stop("video.too-many-interlaced-segments", "Too many separate interlaced sections",
-                                       "Trim the video into shorter parts and clean each part.")
-                        segments.append((start, last_interlaced))
-                        start = candidate_start = last_interlaced = None
+                        yield start, candidate_end
+                        start = candidate_start = candidate_end = None
                         interlaced_run = progressive_run = 0
     finally:
         frames.close()
     if start is not None:
-        if len(segments) == _MAX_SEGMENTS:
-            raise Stop("video.too-many-interlaced-segments", "Too many separate interlaced sections",
-                       "Trim the video into shorter parts and clean each part.")
-        segments.append((start, last_interlaced))
-    return segments
+        yield start, None
 
 
 def _comb_lines(inp):
@@ -1728,7 +1743,41 @@ def _comb_lines(inp):
     Replaces the old first-300-frame global-majority check with temporally
     localized detection that works across the complete video duration.
     """
-    return bool(_comb_lines_segments(inp))
+    segments = _comb_lines_segments(inp)
+    try:
+        return next(segments, None) is not None
+    finally:
+        segments.close()
+
+
+def _write_comb_commands(inp, path, smooth_motion):
+    """Write one command per segment without retaining the segment list."""
+    def command_time(value):
+        # sendcmd uses '-' to separate bounds and cannot parse exponent notation.
+        return format(Decimal(str(value)), "f")
+
+    count = 0
+    with open(path, "w", encoding="utf-8") as commands:
+        for start, end in _comb_lines_segments(inp):
+            interval = command_time(start) + (f"-{command_time(end)}" if end is not None else "")
+            entry = "[enter] overlay@pick x W"
+            leave = ", [leave] overlay@pick x 0" if end is not None else ""
+            if smooth_motion:
+                entry += ", [enter] setpts@cadence expr PTS"
+                if end is not None:
+                    leave += ", [leave] setpts@cadence expr 'if(mod(N,2),NAN,PTS)'"
+            commands.write(f"{interval} {entry}{leave};\n")
+            count += 1
+    return count
+
+
+def _comb_filter_graph(steps, look, smooth_motion):
+    mode = "send_field" if smooth_motion else "send_frame"
+    graph = (f"[0:V:0]setpts=PTS-STARTPTS,split[original][correction];[correction]bwdif=mode={mode},"
+             "sendcmd=f=commands.txt[corrected];[corrected][original]overlay@pick=x=0")
+    if smooth_motion:
+        graph += ",setpts@cadence=if(mod(N\\,2)\\,NAN\\,PTS),select=not(isnan(t))"
+    return graph + "," + ",".join(steps + [look + "setsar=1", "crop=trunc(iw/2)*2:trunc(ih/2)*2"]) + "[v]"
 
 
 def video_restore_clean_up(inp, s, out_dir):
@@ -1738,46 +1787,48 @@ def video_restore_clean_up(inp, s, out_dir):
     noise, lines = float(s.get("noise", 0.4)), str(s.get("comb_lines", "auto"))
     steps = []
     woven = False
+    stage = None
 
-    if lines == "remove":
-        # Unconditional deinterlacing of the entire video (existing behavior).
-        woven = True
-        steps.append(f"bwdif=mode={'send_field' if s.get('smooth_motion', False) else 'send_frame'}")
-    elif lines == "keep":
-        # Skip deinterlacing entirely (existing behavior).
-        woven = False
-    else:  # lines == "auto"
-        segments = _comb_lines_segments(inp)
-        if segments:
+    try:
+        if lines == "remove":
+            # Unconditional deinterlacing of the entire video (existing behavior).
             woven = True
-            # Build a selective enable expression: bwdif runs only on detected
-            # interlaced segments; progressive sections pass through untouched.
-            enable_expr = "+".join(f"between(t,{start:.6f},{end:.6f})" for start, end in segments)
-            mode = 'send_field' if s.get('smooth_motion', False) else 'send_frame'
-            steps.append(f"bwdif=deint=all:mode={mode}:enable='{enable_expr}'")
+            steps.append(f"bwdif=mode={'send_field' if s.get('smooth_motion', False) else 'send_frame'}")
+        elif lines == "auto":
+            stage = tempfile.TemporaryDirectory(dir=out_dir)
+            woven = bool(_write_comb_commands(inp, os.path.join(stage.name, "commands.txt"),
+                                               s.get("smooth_motion", False)))
 
-    if s.get("blocks", False):
-        steps.append("deblock=filter=strong:block=8")
-    if s.get("flicker", False):
-        steps.append("deflicker=size=9:mode=am")
-    if noise:
-        # Brightness carries the detail and colour the ugliest specks, so colour is cleaned harder.
-        steps.append(f"hqdn3d={16 * noise:.2f}:{20 * noise:.2f}:{24 * noise:.2f}:{28 * noise:.2f}")
-    sharpen = float(s.get("sharpen", 0))
-    if sharpen:
-        steps.append(f"unsharp=5:5:{sharpen:.2f}:5:5:0")
-    if not steps:
-        raise Stop("video.nothing-to-do", "every step is turned off and the video has no comb lines",
-                   "raise 'noise', or turn on 'flicker' or 'blocks'")
-    look = _sdr(info) + _square(info)
-    # The clean picture needs a finer encoder setting, or its smooth areas turn into blocks again.
-    out = os.path.join(out_dir, "video.mp4")
-    _run(["-i", inp, "-map", "0:V:0", "-map", "0:a:0?", "-vf", ",".join(steps) + "," + look + "setsar=1",
-          *_video_encode_args("mp4", crf=18),
-          *(["-fps_mode", "passthrough"] if lines == "auto" and woven else []), out])
-    made = _video_out(out, "mp4")
-    made["props"]["comb_lines_removed"] = woven
-    return {"video": made}
+        if s.get("blocks", False):
+            steps.append("deblock=filter=strong:block=8")
+        if s.get("flicker", False):
+            steps.append("deflicker=size=9:mode=am")
+        if noise:
+            # Brightness carries the detail and colour the ugliest specks, so colour is cleaned harder.
+            steps.append(f"hqdn3d={16 * noise:.2f}:{20 * noise:.2f}:{24 * noise:.2f}:{28 * noise:.2f}")
+        sharpen = float(s.get("sharpen", 0))
+        if sharpen:
+            steps.append(f"unsharp=5:5:{sharpen:.2f}:5:5:0")
+        if not steps and not woven:
+            raise Stop("video.nothing-to-do", "every step is turned off and the video has no comb lines",
+                       "raise 'noise', or turn on 'flicker' or 'blocks'")
+        look = _sdr(info) + _square(info)
+        out = os.path.join(out_dir, "video.mp4")
+        if lines == "auto" and woven:
+            with open(os.path.join(stage.name, "graph.txt"), "w", encoding="utf-8") as script:
+                script.write(_comb_filter_graph(steps, look, s.get("smooth_motion", False)))
+            _run(["-i", os.path.abspath(inp), "-/filter_complex", "graph.txt", "-map", "[v]",
+                  "-map", "0:a:0?", *_video_encode_args("mp4", crf=18), "-fps_mode", "passthrough",
+                  os.path.abspath(out)], cwd=stage.name, even_frame=False)
+        else:
+            _run(["-i", inp, "-map", "0:V:0", "-map", "0:a:0?", "-vf", ",".join(steps) + "," + look + "setsar=1",
+                  *_video_encode_args("mp4", crf=18), out])
+        made = _video_out(out, "mp4")
+        made["props"]["comb_lines_removed"] = woven
+        return {"video": made}
+    finally:
+        if stage is not None:
+            stage.cleanup()
 
 
 def video_stabilize_deshake(inp, s, out_dir):
