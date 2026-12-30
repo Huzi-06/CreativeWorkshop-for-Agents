@@ -1092,6 +1092,235 @@ class Cache(unittest.TestCase):
                                                "format": "png", "type": "Image"}})
             self.assertIsNone(store.cache_get("test"))
 
+    def _make_store(self):
+        return system_with(state_dir=tempfile.mkdtemp())["store"]
+
+    def _put_cached(self, store, key, source):
+        ref = store.put(source, "Image")
+        store.cache_put(key, {"image": ref})
+        return ref
+
+    def _corrupt(self, path, mode):
+        if mode == "same-size":
+            size = os.path.getsize(path)
+            with open(path, "r+b") as f:
+                f.write(b"X" * size)
+        elif mode == "truncate":
+            with open(path, "r+b") as f:
+                f.truncate(max(1, os.path.getsize(path) // 2))
+        elif mode == "empty":
+            open(path, "wb").close()
+        elif mode == "remove":
+            os.remove(path)
+
+    def test_cache_get_hits_for_valid_cached_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self.assertEqual(store.cache_get("k"), {"image": ref})
+
+    def test_cache_get_misses_on_same_size_corruption(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self._corrupt(ref["path"], "same-size")
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_misses_on_truncated_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self._corrupt(ref["path"], "truncate")
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_misses_on_corrupted_empty_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self._corrupt(ref["path"], "empty")
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_preserves_valid_empty_object(self):
+        store = self._make_store()
+        empty = os.path.join(tempfile.mkdtemp(dir=os.path.dirname(FIXTURE)), "empty.png")
+        open(empty, "wb").close()
+        ref = store.put(empty, "Image")
+        store.cache_put("k", {"image": ref})
+        self.assertEqual(store.cache_get("k"), {"image": ref})
+
+    def test_cache_get_misses_on_missing_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self._corrupt(ref["path"], "remove")
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_misses_on_invalid_recorded_digest(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        bad_ref = dict(ref, hash="sha256:" + "0" * 63)  # wrong hex length
+        store.cache_put("k", {"image": bad_ref})
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_misses_on_non_hex_recorded_digest(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        bad_ref = dict(ref, hash="sha256:" + "g" * 64)  # not hex
+        store.cache_put("k", {"image": bad_ref})
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_misses_on_missing_hash_field(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        bad_ref = {k: v for k, v in ref.items() if k != "hash"}
+        store.cache_put("k", {"image": bad_ref})
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_misses_on_object_path_digest_mismatch(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        path = ref["path"]
+        folder, name = os.path.split(path)
+        wrong_path = os.path.join(folder, "deadbeef00000000000000000000000000000000000000000000000000000000.png")
+        os.rename(path, wrong_path)
+        bad_ref = dict(ref, path=wrong_path)
+        store.cache_put("k", {"image": bad_ref})
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_rejects_object_outside_the_store(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        outsider = os.path.join(tempfile.mkdtemp(), "outside.png")
+        shutil.copyfile(ref["path"], outsider)
+        bad_ref = dict(ref, path=outsider)
+        store.cache_put("k", {"image": bad_ref})
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_cache_get_misses_for_all_entries_referencing_corrupted_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        for key in ("a", "b", "c"):
+            store.cache_put(key, {"image": ref})
+        self._corrupt(ref["path"], "same-size")
+        for key in ("a", "b", "c"):
+            self.assertIsNone(store.cache_get(key))
+
+    def test_put_dedup_reuses_valid_object(self):
+        store = self._make_store()
+        first = store.put(FIXTURE, "Image")
+        second = store.put(FIXTURE, "Image")
+        self.assertEqual(first["path"], second["path"])
+        self.assertEqual(first["hash"], second["hash"])
+
+    def test_put_dedup_replaces_corrupted_object(self):
+        store = self._make_store()
+        ref = store.put(FIXTURE, "Image")
+        self._corrupt(ref["path"], "same-size")
+        # Re-putting the same content must detect the corrupted object and rewrite it.
+        new_ref = store.put(FIXTURE, "Image")
+        self.assertEqual(new_ref["hash"], ref["hash"])
+        self.assertEqual(new_ref["path"], ref["path"])
+        # The object on disk must now hash to its recorded digest.
+        import hashlib
+        with open(new_ref["path"], "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        self.assertEqual(digest, new_ref["hash"].split(":", 1)[1])
+
+    def test_export_copies_valid_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        dest = os.path.join(tempfile.mkdtemp(), "exported.png")
+        result = store.export(ref, dest)
+        self.assertEqual(result, dest)
+        import hashlib
+        with open(dest, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        self.assertEqual(digest, ref["hash"].split(":", 1)[1])
+
+    def test_export_refuses_corrupted_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self._corrupt(ref["path"], "same-size")
+        dest = os.path.join(tempfile.mkdtemp(), "exported.png")
+        with self.assertRaises(RuntimeError) as ctx:
+            store.export(ref, dest)
+        self.assertEqual(getattr(ctx.exception, "error", {}).get("code"), "store.corrupt")
+        self.assertFalse(os.path.exists(dest))
+
+    def test_export_failed_verification_preserves_existing_destination(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self._corrupt(ref["path"], "same-size")
+        dest = os.path.join(tempfile.mkdtemp(), "existing.png")
+        with open(dest, "wb") as f:
+            f.write(b"pre-existing-valid-content")
+        before = open(dest, "rb").read()
+        with self.assertRaises(RuntimeError) as ctx:
+            store.export(ref, dest)
+        self.assertEqual(getattr(ctx.exception, "error", {}).get("code"), "store.corrupt")
+        self.assertEqual(open(dest, "rb").read(), before)
+
+    def test_cache_get_misses_on_unreadable_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        os.chmod(ref["path"], 0o000)
+        self.addCleanup(os.chmod, ref["path"], 0o644)
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_executor_regenerates_on_corrupted_cached_object(self):
+        s = system_with(state_dir=tempfile.mkdtemp())
+        first = s["pipeline"].run("image.filter.blur", [FIXTURE])[0]["steps"][0]
+        self.assertFalse(first["cached"])
+        # Corrupt the stored output object so the second run misses and regenerates.
+        ref = first["output"]
+        self._corrupt(ref["path"], "same-size")
+        second = s["pipeline"].run("image.filter.blur", [FIXTURE])[0]["steps"][0]
+        self.assertFalse(second["cached"])
+        self.assertEqual(first["output"]["hash"], second["output"]["hash"])
+
+    def test_cache_get_dedupes_verification_for_same_object(self):
+        """Multiple refs to the same object are hashed only once within a cache_get call."""
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        # Two refs pointing to the same object path.
+        store.cache_put("k", {"image": ref, "thumbnail": dict(ref)})
+        result = store.cache_get("k")
+        self.assertEqual(result, {"image": ref, "thumbnail": dict(ref)})
+
+    def test_cache_get_misses_when_same_object_has_conflicting_digests(self):
+        """Same object path with two different expected digests is corrupt."""
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        bad_ref = dict(ref, hash="sha256:" + "0" * 64)
+        store.cache_put("k", {"image": ref, "thumbnail": bad_ref})
+        self.assertIsNone(store.cache_get("k"))
+
+    def test_export_output_matches_source_object(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        import hashlib
+        with open(ref["path"], "rb") as f:
+            source_digest = hashlib.sha256(f.read()).hexdigest()
+        dest = os.path.join(tempfile.mkdtemp(), "exported.png")
+        result = store.export(ref, dest)
+        self.assertEqual(result, dest)
+        with open(dest, "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), source_digest)
+
+    def test_export_to_directory_destination(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        dest_dir = tempfile.mkdtemp()
+        result = store.export(ref, dest_dir)
+        expected = os.path.join(dest_dir, os.path.basename(ref["path"]))
+        self.assertEqual(result, expected)
+        self.assertTrue(os.path.exists(result))
+
+    def test_export_failed_verification_leaves_no_partial_output(self):
+        store = self._make_store()
+        ref = self._put_cached(store, "k", FIXTURE)
+        self._corrupt(ref["path"], "same-size")
+        dest = os.path.join(tempfile.mkdtemp(), "exported.png")
+        with self.assertRaises(RuntimeError) as ctx:
+            store.export(ref, dest)
+        self.assertEqual(getattr(ctx.exception, "error", {}).get("code"), "store.corrupt")
+        self.assertFalse(os.path.exists(dest))
+
     def test_crashed_provider_session_is_closed_and_removed(self):
         with tempfile.TemporaryDirectory() as folder:
             s = system_with(state_dir=folder)
