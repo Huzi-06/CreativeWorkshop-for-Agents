@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 import yaml
 
@@ -1284,6 +1285,70 @@ class Cache(unittest.TestCase):
         dest = os.path.join(tempfile.mkdtemp(), "exported.webp")
         self._assert_corrupt(lambda: store.export(bad_ref, dest))
         self.assertFalse(os.path.exists(dest))
+
+    def _write_zip(self, path, names):
+        with zipfile.ZipFile(path, "w") as archive:
+            for name in names:
+                archive.writestr(name, b"content")
+
+    def test_cache_get_distinguishes_ooxml_and_zip_container_formats(self):
+        cases = (("docx", "word/document.xml"), ("xlsx", "xl/workbook.xml"),
+                 ("pptx", "ppt/presentation.xml"))
+        with tempfile.TemporaryDirectory() as folder:
+            for fmt, member in cases:
+                with self.subTest(fmt=fmt):
+                    store = self._make_store()
+                    source = os.path.join(folder, f"sample.{fmt}")
+                    self._write_zip(source, [member])
+                    ref = self._put_cached(store, "k", source, "Document")
+                    self.assertEqual(ref["format"], fmt)
+                    self.assertEqual(store.cache_get("k"), {"image": ref})
+                    for wrong in [name for name, _ in cases if name != fmt]:
+                        bad = dict(ref, format=wrong)
+                        store.cache_put("k", {"image": bad})
+                        self._assert_corrupt(lambda: store.cache_get("k"))
+                        dest = os.path.join(folder, f"exported-{fmt}-{wrong}")
+                        self._assert_corrupt(lambda: store.export(bad, dest))
+                        self.assertFalse(os.path.exists(dest))
+            store = self._make_store()
+            plain = os.path.join(folder, "plain.zip")
+            self._write_zip(plain, ["note.txt"])
+            ref = self._put_cached(store, "k", plain, "Document")
+            self.assertEqual(ref["format"], "zip")
+            self.assertEqual(store.cache_get("k"), {"image": ref})
+            store.cache_put("k", {"image": dict(ref, format="docx")})
+            self._assert_corrupt(lambda: store.cache_get("k"))
+
+    def test_executor_reports_malformed_cache_records_without_provider(self):
+        output_source = os.path.join(ROOT, "conformance", "fixtures", "image", "codes.png")
+        for case in ("invalid-json", "missing-format", "missing-object", "wrong-format"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                s = system_with(state_dir=folder)
+                calls = []
+                session = self._fake_session(calls, output_source)
+                with mock.patch.object(s["runtime"], "session", return_value=session):
+                    first = s["pipeline"].run("image.adjust.invert", [FIXTURE])[0]["steps"][0]
+                    self.assertFalse(first["cached"])
+                    self.assertEqual(calls, ["invoke"])
+                    cache_files = os.listdir(s["store"].cache)
+                    self.assertEqual(len(cache_files), 1)
+                    cache_path = os.path.join(s["store"].cache, cache_files[0])
+                    key = cache_files[0][:-len(".json")]
+                    with open(cache_path, encoding="utf-8") as f:
+                        cached = json.load(f)
+                    if case == "invalid-json":
+                        with open(cache_path, "w", encoding="utf-8") as f:
+                            f.write("not json")
+                    elif case == "missing-format":
+                        bad = dict(cached["image"])
+                        bad.pop("format")
+                        s["store"].cache_put(key, {"image": bad})
+                    elif case == "missing-object":
+                        os.remove(cached["image"]["path"])
+                    else:
+                        s["store"].cache_put(key, {"image": dict(cached["image"], format="webp")})
+                    self._assert_corrupt(lambda: s["pipeline"].run("image.adjust.invert", [FIXTURE]))
+                    self.assertEqual(calls, ["invoke"])
 
     def test_cache_get_accepts_canonical_format_aliases(self):
         store = self._make_store()

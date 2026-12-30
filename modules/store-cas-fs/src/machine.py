@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import zipfile
 from contextlib import contextmanager
 
 # Endings that name the same format as another one, matching the interface and registry spellings.
@@ -12,8 +13,9 @@ FORMAT_ALIASES = {"jpg": "jpeg", "tif": "tiff", "apng": "png", "m4v": "mp4", "ai
                   "htm": "html", "markdown": "md", "ssa": "ass", "icm": "icc"}
 
 # Recorded format names accepted for each content signature we can identify from the header.
-# Container families keep legitimate formats together (for example zip-based documents and
-# raw camera files that use the TIFF container).
+# Container families keep legitimate formats together where the header cannot reliably tell
+# them apart: TIFF raw camera formats, ISO BMFF media, Ogg/Opus, and Matroska/WebM. ZIP-based
+# formats are refined by their entry names where standard conventions identify them.
 FORMAT_FAMILIES = {
     "png": {"png"},
     "jpeg": {"jpeg"},
@@ -25,7 +27,14 @@ FORMAT_FAMILIES = {
     "ico": {"ico"},
     "psd": {"psd"},
     "pdf": {"pdf", "ai"},
-    "zip": {"zip", "docx", "xlsx", "pptx", "odt", "epub", "3mf", "rig"},
+    "zip": {"zip"},
+    "docx": {"docx", "zip"},
+    "xlsx": {"xlsx", "zip"},
+    "pptx": {"pptx", "zip"},
+    "odt": {"odt", "zip"},
+    "epub": {"epub", "zip"},
+    "3mf": {"3mf", "zip"},
+    "rig": {"rig", "zip"},
     "glb": {"glb"},
     "flac": {"flac"},
     "ogg": {"ogg", "opus"},
@@ -118,7 +127,7 @@ class Store:
                 raise _corrupt(f"object {path_str} cannot be read: {exc}", CACHE_FIX) from None
             if actual != expected:
                 raise _corrupt(f"object {path_str} does not match its recorded digest", CACHE_FIX)
-            detected = _detect_format(head)
+            detected = _detect_format(head, tmp)
             if not _format_matches(fmt, detected):
                 raise _corrupt(f"object {path_str} is {detected}, not the recorded format {fmt}",
                                CACHE_FIX)
@@ -187,7 +196,7 @@ class Store:
             actual, head = _digest_and_head(path)
             if actual is None or actual != expected:
                 raise _corrupt(f"cached object {path_str} does not match its recorded digest", CACHE_FIX)
-            detected = _detect_format(head)
+            detected = _detect_format(head, path)
             if not _format_matches(fmt, detected):
                 raise _corrupt(f"object {path_str} is {detected}, not the recorded format {fmt}", CACHE_FIX)
             _verified[path_str] = (expected, detected)
@@ -264,7 +273,38 @@ def _hash_and_copy(src, dst):
     return h.hexdigest(), bytes(head)
 
 
-def _detect_format(head):
+def _zip_format(path):
+    """Identify common ZIP-based formats from their standard entry names, or return plain zip."""
+    if path is None:
+        return "zip"
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+            if "word/document.xml" in names:
+                return "docx"
+            if "xl/workbook.xml" in names:
+                return "xlsx"
+            if "ppt/presentation.xml" in names:
+                return "pptx"
+            if "rig.json" in names:
+                return "rig"
+            if "mimetype" in names:
+                try:
+                    mimetype = archive.read("mimetype").decode("utf-8", "ignore").strip()
+                except (KeyError, OSError, RuntimeError, ValueError, NotImplementedError):
+                    mimetype = ""
+                if mimetype == "application/epub+zip":
+                    return "epub"
+                if mimetype.startswith("application/vnd.oasis.opendocument.text"):
+                    return "odt"
+            if any(name.startswith("3D/") for name in names):
+                return "3mf"
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+        pass
+    return "zip"
+
+
+def _detect_format(head, path=None):
     """Identify a supported file format from the first bytes of its content, or None."""
     if not head:
         return None
@@ -294,7 +334,7 @@ def _detect_format(head):
     if head.startswith(b"%PDF"):
         return "pdf"
     if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
-        return "zip"
+        return _zip_format(path)
     if head.startswith(b"glTF"):
         return "glb"
     if head.startswith(b"fLaC"):
