@@ -1528,14 +1528,207 @@ def video_frames_thumbnail(inp, s, out_dir):
     return {"image": {"path": out, "format": "png", "props": _png_props(out)}}
 
 
+# Three successive classifications establish a run. One or two contrary
+# classifications are uncertain; three progressive frames end a segment.
+# Keep the filter expression short enough for a Windows command line. A video
+# with more segments fails explicitly instead of leaving late sections untreated.
+_MIN_CONSECUTIVE_INTERLACED = 3        # frames to start a segment
+_MIN_CONSECUTIVE_PROGRESSIVE = 3       # frames to end a segment
+_MAX_SEGMENTS = 30
+
+
+_IDET_IDLE_TIMEOUT = 60
+_IDET_MAX_LINE = 16384
+
+
+def _idet_lines(proc):
+    """Read a subprocess pipe portably with bounded chunks and an idle deadline."""
+    import queue
+    import threading
+
+    chunks = queue.Queue(maxsize=8)
+    stopping = threading.Event()
+
+    def send(item):
+        while not stopping.is_set():
+            try:
+                chunks.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def read_pipe():
+        try:
+            while not stopping.is_set():
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                send(chunk)
+        except OSError as exc:
+            send(exc)
+        finally:
+            send(None)
+
+    reader = threading.Thread(target=read_pipe, daemon=True)
+    reader.start()
+    pending = b""
+    finished = False
+    try:
+        while True:
+            try:
+                item = chunks.get(timeout=_IDET_IDLE_TIMEOUT)
+            except queue.Empty as exc:
+                raise Stop("video.detect-stalled", "Interlacing detection stopped responding",
+                           "Try a shorter or less damaged video.") from exc
+            if isinstance(item, OSError):
+                raise Stop("video.detect-failed", f"Could not read interlacing data: {item}",
+                           "Check that the video is readable.") from item
+            if item is None:
+                finished = True
+                break
+            pending += item
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                if len(line) > _IDET_MAX_LINE:
+                    raise Stop("video.detect-failed", "Interlacing metadata line is too long",
+                               "Check that the video is readable.")
+                yield line.decode("utf-8", errors="replace").strip()
+            if len(pending) > _IDET_MAX_LINE:
+                raise Stop("video.detect-failed", "Interlacing metadata line is too long",
+                           "Check that the video is readable.")
+        if pending:
+            yield pending.decode("utf-8", errors="replace").strip()
+    finally:
+        stopping.set()
+        if not finished and proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        reader.join(timeout=5)
+
+
+def _parse_idet_lines(lines):
+    """Pair each classification with the PTS printed in its own metadata record."""
+    timestamp = classification = None
+    in_record = False
+    previous = None
+
+    def complete():
+        if timestamp is None or classification is None:
+            raise Stop("video.detect-failed", "Incomplete interlacing metadata record",
+                       "Check that the video is readable.")
+        return classification, timestamp
+
+    for line in lines:
+        if line.startswith("frame:"):
+            if in_record:
+                yield complete()
+            match = re.search(r"\bpts_time:([^\s]+)", line)
+            try:
+                timestamp = float(match.group(1)) if match else None
+            except ValueError:
+                timestamp = None
+            if timestamp is None or not math.isfinite(timestamp) or (previous is not None and timestamp <= previous):
+                raise Stop("video.detect-failed", "Invalid interlacing presentation timestamp",
+                           "Check that the video timestamps are readable and ordered.")
+            previous = timestamp
+            classification = None
+            in_record = True
+        elif line.startswith("lavfi.idet.single.current_frame="):
+            classification = line.partition("=")[2]
+            if not in_record or classification not in ("tff", "bff", "progressive", "undetermined"):
+                raise Stop("video.detect-failed", "Invalid interlacing classification",
+                           "Check that the video is readable.")
+    if in_record:
+        yield complete()
+    else:
+        raise Stop("video.detect-failed", "No interlacing metadata was produced",
+                   "Check that the video contains readable pictures.")
+
+
+def _iter_idet_frames(inp):
+    """Yield classification and presentation time from one FFmpeg metadata pass."""
+    cmd = [FFMPEG, "-hide_banner", "-nostdin", "-v", "error", "-i", inp, "-map", "0:V:0",
+           "-vf", "idet,metadata=print:file=-:key=lavfi.idet.single.current_frame",
+           "-f", "null", "-"]
+    with tempfile.TemporaryFile() as errors:
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, bufsize=0)
+        except OSError as exc:
+            raise Stop("video.detect-failed", f"Could not start interlacing detection: {exc}",
+                       "Check that the video tool is available.") from exc
+        try:
+            lines = _idet_lines(proc)
+            try:
+                yield from _parse_idet_lines(lines)
+            finally:
+                lines.close()
+            try:
+                status = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired as exc:
+                raise Stop("video.detect-stalled", "Interlacing detection did not exit",
+                           "Try a shorter or less damaged video.") from exc
+            if status:
+                errors.seek(0)
+                detail = errors.read(2048).decode("utf-8", errors="replace").strip()
+                raise Stop("video.detect-failed", detail or "Interlacing detection failed",
+                           "Check that the video is readable.")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+
+def _comb_lines_segments(inp):
+    """Find interlaced runs; three progressive frames confirm a boundary."""
+    segments = []
+    start = candidate_start = last_interlaced = None
+    interlaced_run = progressive_run = 0
+    frames = _iter_idet_frames(inp)
+    try:
+        for classification, t in frames:
+            is_interlaced = classification in ("tff", "bff")
+            if start is None:
+                if is_interlaced:
+                    if interlaced_run == 0:
+                        candidate_start = t
+                    interlaced_run += 1
+                    if interlaced_run >= _MIN_CONSECUTIVE_INTERLACED:
+                        start = candidate_start
+                        last_interlaced = t
+                        progressive_run = 0
+                else:
+                    interlaced_run = 0
+            else:
+                if is_interlaced:
+                    progressive_run = 0
+                    last_interlaced = t
+                else:
+                    progressive_run += 1
+                    if progressive_run >= _MIN_CONSECUTIVE_PROGRESSIVE:
+                        if len(segments) == _MAX_SEGMENTS:
+                            raise Stop("video.too-many-interlaced-segments", "Too many separate interlaced sections",
+                                       "Trim the video into shorter parts and clean each part.")
+                        segments.append((start, last_interlaced))
+                        start = candidate_start = last_interlaced = None
+                        interlaced_run = progressive_run = 0
+    finally:
+        frames.close()
+    if start is not None:
+        if len(segments) == _MAX_SEGMENTS:
+            raise Stop("video.too-many-interlaced-segments", "Too many separate interlaced sections",
+                       "Trim the video into shorter parts and clean each part.")
+        segments.append((start, last_interlaced))
+    return segments
+
+
 def _comb_lines(inp):
-    """True when the pictures are woven from two moments, as television and tape recordings are."""
-    log = _run(["-i", inp, "-map", "0:V:0", "-vf", "idet", "-frames:v", "300", "-f", "null", "-"])
-    seen = re.findall(r"Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)", log)
-    if not seen:
-        return False
-    top, bottom, whole = map(int, seen[-1])
-    return top + bottom > whole
+    """True when interlacing is detected anywhere in the video timeline.
+
+    Replaces the old first-300-frame global-majority check with temporally
+    localized detection that works across the complete video duration.
+    """
+    return bool(_comb_lines_segments(inp))
 
 
 def video_restore_clean_up(inp, s, out_dir):
@@ -1543,10 +1736,26 @@ def video_restore_clean_up(inp, s, out_dir):
     if not info["has_video"]:
         raise Stop("video.no-picture", "this file has no picture to clean", "choose a video")
     noise, lines = float(s.get("noise", 0.4)), str(s.get("comb_lines", "auto"))
-    woven = lines == "remove" or lines == "auto" and _comb_lines(inp)
     steps = []
-    if woven:           # first of all: every other step would smear the two moments together
+    woven = False
+
+    if lines == "remove":
+        # Unconditional deinterlacing of the entire video (existing behavior).
+        woven = True
         steps.append(f"bwdif=mode={'send_field' if s.get('smooth_motion', False) else 'send_frame'}")
+    elif lines == "keep":
+        # Skip deinterlacing entirely (existing behavior).
+        woven = False
+    else:  # lines == "auto"
+        segments = _comb_lines_segments(inp)
+        if segments:
+            woven = True
+            # Build a selective enable expression: bwdif runs only on detected
+            # interlaced segments; progressive sections pass through untouched.
+            enable_expr = "+".join(f"between(t,{start:.6f},{end:.6f})" for start, end in segments)
+            mode = 'send_field' if s.get('smooth_motion', False) else 'send_frame'
+            steps.append(f"bwdif=deint=all:mode={mode}:enable='{enable_expr}'")
+
     if s.get("blocks", False):
         steps.append("deblock=filter=strong:block=8")
     if s.get("flicker", False):
@@ -1564,7 +1773,8 @@ def video_restore_clean_up(inp, s, out_dir):
     # The clean picture needs a finer encoder setting, or its smooth areas turn into blocks again.
     out = os.path.join(out_dir, "video.mp4")
     _run(["-i", inp, "-map", "0:V:0", "-map", "0:a:0?", "-vf", ",".join(steps) + "," + look + "setsar=1",
-          *_video_encode_args("mp4", crf=18), out])
+          *_video_encode_args("mp4", crf=18),
+          *(["-fps_mode", "passthrough"] if lines == "auto" and woven else []), out])
     made = _video_out(out, "mp4")
     made["props"]["comb_lines_removed"] = woven
     return {"video": made}
