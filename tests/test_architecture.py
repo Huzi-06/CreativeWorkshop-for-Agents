@@ -1249,18 +1249,30 @@ class Cache(unittest.TestCase):
         dest = os.path.join(tempfile.mkdtemp(), "existing.png")
         with open(dest, "wb") as f:
             f.write(b"pre-existing-valid-content")
-        before = open(dest, "rb").read()
+        with open(dest, "rb") as f:
+            before = f.read()
         with self.assertRaises(RuntimeError) as ctx:
             store.export(ref, dest)
         self.assertEqual(getattr(ctx.exception, "error", {}).get("code"), "store.corrupt")
-        self.assertEqual(open(dest, "rb").read(), before)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), before)
 
     def test_cache_get_misses_on_unreadable_object(self):
         store = self._make_store()
         ref = self._put_cached(store, "k", FIXTURE)
-        os.chmod(ref["path"], 0o000)
-        self.addCleanup(os.chmod, ref["path"], 0o644)
-        self.assertIsNone(store.cache_get("k"))
+        # Resolve symlinks (e.g. /var -> /private/var on macOS) so the mock
+        # matches the resolved path that cache_get passes to open().
+        object_path = os.path.realpath(ref["path"])
+
+        original_open = open
+
+        def mock_open(path, mode="r", *args, **kwargs):
+            if os.fspath(path) == object_path and "b" in str(mode):
+                raise PermissionError(f"cannot read {object_path}")
+            return original_open(path, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=mock_open):
+            self.assertIsNone(store.cache_get("k"))
 
     def test_executor_regenerates_on_corrupted_cached_object(self):
         s = system_with(state_dir=tempfile.mkdtemp())
